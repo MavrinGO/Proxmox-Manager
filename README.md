@@ -197,3 +197,209 @@ docker compose up -d --build web
 ```
 
 Ранее сохранённый выбор языка в браузере имеет приоритет над значением по умолчанию.
+
+---
+
+# Proxmox Manager
+
+A self-hosted web panel for managing Proxmox VE, virtual machines, updates, and automation with Ansible and Bash.
+
+The interface supports Russian and English. You can switch languages in the panel. The default language is configured with `VITE_DEFAULT_LANGUAGE` in `.env` (`ru` or `en`). A language previously saved in the browser takes precedence.
+
+## Features
+
+- Overview of Proxmox nodes, resources, and VMs; start, stop, restart, delete, and convert a stopped VM into a template.
+- Create VMs with configurable VMID, IP address, CPU, memory, disk, cloud-init, swap, packages, and optional ISO.
+- Create VMs by cloning an existing Proxmox template, including the clean-disk option.
+- VM inventory with search and sorting.
+- Update guest systems and Proxmox VE packages. Task logs, version summaries, and reboot-required status are shown in the interface.
+- Update packages on Ubuntu, Debian, and Astra Linux. Ubuntu can also be upgraded to the next available LTS release. The current Astra workflow updates packages from configured repositories; it does not perform a release upgrade.
+- Run Bash scripts on selected running VMs or on the Proxmox node and view command output and logs.
+- Edit Ansible playbooks and Bash scripts, and manage files and folders.
+- Task history, streaming logs, user roles, and configurable permissions.
+- Store Proxmox configuration and secrets in PostgreSQL. Panel secrets are encrypted with a Fernet key.
+
+## Requirements
+
+- A Linux machine with Docker Engine and the Docker Compose plugin.
+- Network connectivity from the Docker host to Proxmox VE over HTTPS/API and SSH.
+- A Proxmox API token with permissions for the operations you want the panel to perform.
+- To clone VMs, a prepared QEMU template in Proxmox with a VMID in the `9000–9999` range (starting with `9`). The VM must be marked as a Proxmox Template and be accessible to the selected node and storage.
+
+Select the template in **Create VM → VM based on a template**. The panel reserves VMIDs `9000–9999` for templates and VMs created from templates; regular VMs use a different range.
+
+## Configure environment variables
+
+Copy the example file and edit it:
+
+```bash
+cp .env.example .env
+nano .env
+```
+
+Generate the values in order:
+
+```bash
+python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
+python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'
+python3 -c 'import secrets; print(secrets.token_urlsafe(24))'
+```
+
+Use the outputs for `SECRET_KEY`, `ENCRYPTION_KEY`, and `POSTGRES_PASSWORD`, respectively. Use the same database password in both `POSTGRES_PASSWORD` and `DATABASE_URL`. Set a unique administrator password as well:
+
+```dotenv
+SECRET_KEY=first_generated_value
+ENCRYPTION_KEY=second_generated_value
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=choose_a_strong_password
+POSTGRES_PASSWORD=third_generated_value
+DATABASE_URL=postgresql+psycopg://proxmox:third_generated_value@db:5432/proxmox
+```
+
+Other variables, including `REDIS_URL`, `ANSIBLE_ROOT`, `MAX_PARALLEL_JOBS`, and `VITE_DEFAULT_LANGUAGE`, have defaults in `.env.example` and can usually be left unchanged.
+
+Never publish `.env`, private SSH keys, or secrets to Git. Keep a backup of `ENCRYPTION_KEY`: without it, secrets stored in the database cannot be decrypted. Back up this key together with the database.
+
+## Create an SSH key for the Proxmox node
+
+Create a PEM-format key **on the Linux machine running the project**:
+
+```bash
+ssh-keygen -t rsa -b 3072 -m PEM -f ~/.ssh/proxmox_manager_ansible -N ""
+```
+
+Install its public key on Proxmox. Replace the example user and address with yours:
+
+```bash
+ssh-copy-id -i ~/.ssh/proxmox_manager_ansible.pub proxmox-admin@192.0.2.10
+```
+
+Test the connection from the same Linux machine:
+
+```bash
+ssh -i ~/.ssh/proxmox_manager_ansible -o IdentitiesOnly=yes proxmox-admin@192.0.2.10
+```
+
+After the connection succeeds, open **Settings → Proxmox connection** and paste the private key:
+
+```bash
+cat ~/.ssh/proxmox_manager_ansible
+```
+
+Paste the complete text from `-----BEGIN RSA PRIVATE KEY-----` to `-----END RSA PRIVATE KEY-----`, without quotes or Markdown fences. The key is stored encrypted in the database; the worker writes it to a temporary file only while a task is running.
+
+## Start the application
+
+From the project root, run:
+
+```bash
+docker compose up -d --build
+```
+
+If your Linux user is not in the Docker group, use `sudo`:
+
+```bash
+sudo docker compose up -d --build
+```
+
+Check the containers:
+
+```bash
+docker compose ps
+docker compose logs -f api worker
+```
+
+Open the panel at `http://SERVER_ADDRESS:8080`. The API is exposed on port `8001`; API documentation is available at `http://SERVER_ADDRESS:8001/docs`.
+
+Stop the containers with `docker compose down`. Do not add `-v` unless you intend to delete the PostgreSQL data volume.
+
+## Configure the panel
+
+Sign in with `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`. Then open **Settings → Proxmox connection** and fill in:
+
+| Field | Value |
+| --- | --- |
+| Proxmox URL | API address, for example `https://192.0.2.10:8006` |
+| SSH host | Node IP address or hostname reachable from the container |
+| Proxmox node | Exact Proxmox node name, for example `pve-node` |
+| API user | Owner of the API token, for example `proxmox-manager@pve` |
+| SSH user | Linux account on the Proxmox node, for example `proxmox-admin` |
+| Token ID and token secret | ID and secret of the API token created in Proxmox |
+| SSH private key | Full contents of the PEM private key created above |
+| Ansible sudo password | SSH user's password, if sudo on the node requires one |
+
+Test the connection and save the settings. For a self-signed Proxmox certificate, disable TLS certificate verification in the settings. In a normal network, use a trusted certificate and keep verification enabled.
+
+### Create a Proxmox API user and token
+
+Create a dedicated account for the panel instead of using your personal account:
+
+1. In the Proxmox web interface, open **Datacenter → Permissions → Users → Add**.
+2. Enter a username such as `proxmox-manager`, select the **Proxmox VE authentication server (pve)** realm, and set a strong password. The user ID will be `proxmox-manager@pve`.
+3. Open **Datacenter → Permissions → API Tokens → Add**. Select `proxmox-manager@pve`, set a Token ID such as `manager`, and leave **Privilege Separation** enabled.
+4. Copy the displayed token **Secret** immediately after creation. Proxmox will not show it again. The token ID is `proxmox-manager@pve!manager`.
+5. Under **Datacenter → Permissions**, add a permission for the user: Path `/`, User `proxmox-manager@pve`, Role `PVEAdmin`, with Propagate enabled.
+6. Add another permission for the API token: Path `/`, API Token `proxmox-manager@pve!manager`, Role `PVEAdmin`, with Propagate enabled.
+7. In the panel settings, enter `proxmox-manager@pve` as **API user**, `manager` as **Token ID**, and the copied value as **Token secret**.
+
+With **Privilege Separation** enabled, the token's effective privileges are limited by both the owner's permissions and the token's ACL, so grant access to both. `PVEAdmin` at path `/` provides broad management access across the cluster. For a stricter setup, create a custom role and limit its path to the required nodes, VMs, and storage; then verify every panel operation. See the [Proxmox VE Administration Guide](https://pve.proxmox.com/pve-docs/pve-admin-guide.pdf).
+
+To update or run scripts on guest VMs, configure their SSH access in **Settings → VM SSH credentials** or in the SSH setup form in the relevant section. Provide each VM's IP, SSH username, and password or private key. Make sure the credentials permit SSH login to the guest itself.
+
+## VM template with a 9*** VMID
+
+Prepare a QEMU VM in Proxmox, configure it, and convert it to a Template. Assign it a VMID from `9000` to `9999`. The panel uses this range to find template sources and reserves it for templates and template-based VMs.
+
+The template must be on storage accessible to the node. Make sure the API token can access the VM and storage, and that the Proxmox and SSH settings are configured. Then select the source in **Create VM → VM based on a template**.
+
+## Updates and automation
+
+### System updates
+
+In **Updates**, select guest VMs or the Proxmox node and choose an operation:
+
+- **Update packages** installs available package updates. Guest package updates support Ubuntu, Debian, and Astra Linux.
+- **Upgrade OS** upgrades Ubuntu to the next available LTS release. For Astra Linux, the current workflow updates packages from configured repositories but does not change the OS release.
+- **Update Proxmox VE** updates packages from repositories configured on the node.
+
+For guest VMs, Ansible connects over SSH using the credentials saved in the panel. Node operations use the Proxmox SSH settings. Logs stream as the task runs; the final summary includes the result, elapsed time, and reboot-required status. Some guest operations reboot a VM if the operating system reports that a reboot is required.
+
+### Ansible playbooks and Bash scripts
+
+Use **Scenarios and scripts** to create and edit folders and files. Ansible playbooks are stored in the `ansible/` tree, and supported YAML playbooks can be run from the editor. Save Bash scripts under `ansible/Bash/` or one of its subfolders to make them available in **Scripts**.
+
+In **Scripts**, choose a Bash file, select one or more running VMs or the Proxmox node, and run it. Save SSH credentials for guest VMs before the first run. The task log displays command output, STDOUT, and execution errors.
+
+Playbooks and scripts run with the access provided by their SSH credentials and any `become` settings in the playbook. Run only files whose contents you trust.
+
+## Services and ports
+
+| Service | Purpose | Host port |
+| --- | --- | --- |
+| `web` | Web interface | `8080` |
+| `api` | REST API and WebSocket task logs | `8001` |
+| `worker` | Runs Ansible tasks through Celery | Internal |
+| `db` | PostgreSQL | `5432` |
+| `redis` | Task queue and log streaming | Internal |
+
+Do not expose PostgreSQL or the API publicly unless required. Configure a firewall, use unique secrets, and grant the Proxmox API token only the permissions the panel needs.
+
+## Interface languages
+
+The interface supports **Russian** and **English**. Select a language in the top bar or on the sign-in screen. Set the default for new browsers in `.env`:
+
+```dotenv
+VITE_DEFAULT_LANGUAGE=en
+```
+
+Rebuild the web service after changing this value:
+
+```bash
+docker compose up -d --build web
+```
+
+A language choice already saved in the browser takes precedence over the configured default.
+
+## License
+
+Add a license file before publishing if you want to specify the terms for using and distributing this project.

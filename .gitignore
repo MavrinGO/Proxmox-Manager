@@ -12,7 +12,7 @@ ansible/custom/
 
 # Personal notes and local documentation drafts
 Промт.txt
-README_Черновик.md
+GITHUB_ИНСТРУКЦИЯ_ЛОКАЛЬНО.md
 
 # Generated build and tool files
 *.tsbuildinfo
