@@ -26,6 +26,22 @@
     - name: Finish interrupted package configuration
       ansible.builtin.command: dpkg --configure -a
       register: dpkg_recovery
+      # Another apt/unattended-upgrades process may own the dpkg lock. Retry
+      # that specific condition for up to ten minutes; fail immediately for
+      # any other dpkg error.
+      retries: 60
+      delay: 10
+      until: >-
+        dpkg_recovery.rc == 0 or
+        (
+          'dpkg frontend lock was locked by another process' not in
+          (dpkg_recovery.stderr | default('') | lower)
+          and 'could not get lock' not in
+          (dpkg_recovery.stderr | default('') | lower)
+          and 'unable to acquire the dpkg frontend lock' not in
+          (dpkg_recovery.stderr | default('') | lower)
+        )
+      failed_when: dpkg_recovery.rc != 0
       changed_when: dpkg_recovery.stdout | length > 0
       environment:
         DEBIAN_FRONTEND: noninteractive
@@ -33,15 +49,18 @@
     - name: Repair incomplete package dependencies
       ansible.builtin.apt:
         state: fixed
+        lock_timeout: 600
 
     - name: Refresh apt package index
       ansible.builtin.apt:
         update_cache: true
         cache_valid_time: 3600
+        lock_timeout: 600
 
     - name: Upgrade guest packages
       ansible.builtin.apt:
         upgrade: dist
+        lock_timeout: 600
       register: guest_update
 
     - name: Check whether a reboot is required

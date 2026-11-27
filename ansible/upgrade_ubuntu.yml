@@ -41,18 +41,68 @@
         update_cache: true
       when: ansible_facts.distribution == 'Ubuntu'
 
+    - name: Read Ubuntu release number before upgrade
+      ansible.builtin.command: lsb_release -rs
+      register: ubuntu_release_version_before
+      changed_when: false
+      when: ansible_facts.distribution == 'Ubuntu'
+
     - name: Upgrade Ubuntu to the next available LTS release
       ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
       register: ubuntu_release_upgrade
-      failed_when: >-
-        ubuntu_release_upgrade.rc != 0 and
-        'There is no development version of an LTS available.' not in ubuntu_release_upgrade.stdout
-      changed_when: ubuntu_release_upgrade.rc == 0
+      failed_when: false
+      changed_when: false
       when: ansible_facts.distribution == 'Ubuntu'
+
+    - name: Read Ubuntu release number after upgrade attempt
+      ansible.builtin.command: lsb_release -rs
+      register: ubuntu_release_version_after
+      changed_when: false
+      when: ansible_facts.distribution == 'Ubuntu'
+
+    - name: Determine Ubuntu release upgrade result
+      ansible.builtin.set_fact:
+        ubuntu_release_changed: "{{ ubuntu_release_version_after.stdout | trim != ubuntu_release_version_before.stdout | trim }}"
+        ubuntu_release_unavailable: >-
+          {{
+            'There is no development version of an LTS available.' in
+            ((ubuntu_release_upgrade.stdout | default('')) ~ ' ' ~ (ubuntu_release_upgrade.stderr | default('')))
+            or
+            (ubuntu_release_upgrade.rc == 0 and ubuntu_release_version_after.stdout | trim == ubuntu_release_version_before.stdout | trim)
+          }}
+      when: ansible_facts.distribution == 'Ubuntu'
+
+    - name: Read Ubuntu release upgrade log after an unexpected failure
+      ansible.builtin.shell: |
+        tail -n 60 /var/log/dist-upgrade/main.log 2>/dev/null || true
+        printf '\n--- apt.log ---\n'
+        tail -n 40 /var/log/dist-upgrade/apt.log 2>/dev/null || true
+      register: ubuntu_release_log
+      changed_when: false
+      when:
+        - ansible_facts.distribution == 'Ubuntu'
+        - ubuntu_release_upgrade.rc != 0
+        - not ubuntu_release_unavailable
+        - not ubuntu_release_changed
+
+    - name: Fail with release-upgrader diagnostics if the OS did not change
+      ansible.builtin.fail:
+        msg: >-
+          do-release-upgrade exited with code {{ ubuntu_release_upgrade.rc }} and the Ubuntu release is still
+          {{ ubuntu_release_version_after.stdout | trim }}.
+          STDOUT: {{ ubuntu_release_upgrade.stdout | default('') }}
+          STDERR: {{ ubuntu_release_upgrade.stderr | default('') }}
+          Upgrade log tail:
+          {{ ubuntu_release_log.stdout | default('No upgrade log was found') }}
+      when:
+        - ansible_facts.distribution == 'Ubuntu'
+        - ubuntu_release_upgrade.rc != 0
+        - not ubuntu_release_unavailable
+        - not ubuntu_release_changed
 
     - name: Reconnect after Ubuntu release upgrade changes Python
       ansible.builtin.meta: reset_connection
-      when: ansible_facts.distribution == 'Ubuntu' and ubuntu_release_upgrade.rc | default(1) == 0
+      when: ansible_facts.distribution == 'Ubuntu' and ubuntu_release_changed
 
     - name: Check whether reboot is required
       ansible.builtin.stat:
@@ -74,5 +124,5 @@
       ansible.builtin.debug:
         msg: >-
           {{ inventory_hostname }}: {{ os_before.stdout }} -> {{ os_after.stdout }};
-          {% if 'astra' in ansible_facts.distribution | lower %}Astra Linux package update completed{% elif ubuntu_release_upgrade.rc | default(1) == 0 %}Ubuntu LTS upgrade completed{% else %}no newer Ubuntu LTS release is offered yet{% endif %};
+          {% if 'astra' in ansible_facts.distribution | lower %}Astra Linux package update completed{% elif ubuntu_release_changed %}Ubuntu LTS upgrade completed{% else %}no newer Ubuntu LTS release is offered yet{% endif %};
           {{ 'reboot required' if reboot_required.stat.exists else 'reboot not required' }}

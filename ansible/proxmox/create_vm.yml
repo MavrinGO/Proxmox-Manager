@@ -252,6 +252,20 @@
       loop: "{{ vms | dict2items }}"
       delegate_to: localhost
       when: not (clean_disk | default(false) | bool)
+
+- name: Run post-creation script on new VMs
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Execute hello.sh inside the new VM
+      ansible.builtin.script:
+        cmd: "{{ playbook_dir }}/script/hello.sh"
+        executable: /bin/bash
+      delegate_to: "{{ item.value.ipaddress }}"
+      loop: "{{ vms | dict2items }}"
+      loop_control:
+        label: "{{ item.value.name }}"
+      when: not (clean_disk | default(false) | bool)
     
 - name: Настройка swap на новых виртуальных машинах
   hosts: localhost
