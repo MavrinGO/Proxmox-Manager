@@ -1,0 +1,47 @@
+---
+- name: Update Proxmox VE packages
+  hosts: proxmox
+  become: true
+  vars_files:
+    - proxmox/group_vars/all/vars
+  tasks:
+    - name: Capture installed versions before update
+      ansible.builtin.shell: |
+        printf 'pve='; pveversion | head -n1
+        printf 'kernel='; uname -r
+        printf 'debian='; cat /etc/debian_version
+      register: proxmox_versions_before
+      changed_when: false
+
+    - name: Refresh Proxmox package index
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Upgrade Proxmox packages
+      ansible.builtin.apt:
+        upgrade: dist
+      register: proxmox_update
+
+    - name: Capture installed versions after update
+      ansible.builtin.shell: |
+        printf 'pve='; pveversion | head -n1
+        printf 'kernel='; uname -r
+        printf 'debian='; cat /etc/debian_version
+      register: proxmox_versions_after
+      changed_when: false
+
+    - name: Check whether Proxmox needs a reboot
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Report Proxmox update summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}:
+          {{ 'Обновление не требуется. ' if not proxmox_update.changed else
+          ('Пакеты обновлены. Proxmox: ' ~ proxmox_versions_before.stdout_lines[0].split('=', 1)[1] ~ ' → ' ~ proxmox_versions_after.stdout_lines[0].split('=', 1)[1] ~
+          '; ядро: ' ~ proxmox_versions_before.stdout_lines[1].split('=', 1)[1] ~ ' → ' ~ proxmox_versions_after.stdout_lines[1].split('=', 1)[1] ~
+          '; Debian: ' ~ proxmox_versions_before.stdout_lines[2].split('=', 1)[1] ~ ' → ' ~ proxmox_versions_after.stdout_lines[2].split('=', 1)[1] ~ '. ') }}
+          {{ 'Требуется перезагрузка!' if reboot_required.stat.exists else 'Перезагрузка не требуется' }}

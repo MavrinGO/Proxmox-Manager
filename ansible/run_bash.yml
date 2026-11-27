@@ -1,0 +1,20 @@
+---
+- name: Execute selected Bash script
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Run requested script
+      ansible.builtin.script:
+        cmd: "{{ bash_script }}"
+        executable: /bin/bash
+      register: bash_result
+      failed_when: false
+
+    - name: Print script STDOUT as separate lines
+      ansible.builtin.debug:
+        var: bash_result.stdout_lines
+
+    - name: Fail when the script returned a non-zero exit code
+      ansible.builtin.fail:
+        msg: "Script failed on {{ inventory_hostname }} with exit code {{ bash_result.rc }}"
+      when: bash_result.rc | int != 0

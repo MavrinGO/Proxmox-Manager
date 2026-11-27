@@ -1,0 +1,6 @@
+# API
+ansible_python_interpreter: /usr/bin/python3
+snippets_storage: local
+snippets_pathe: '/var/lib/vz/snippets/'
+timezone: 'Europe/Saratov'
+locale: 'en_US.UTF-8'

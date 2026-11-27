@@ -1,0 +1,530 @@
+---
+- name: Create cloud-init files
+  hosts: proxmox
+  tasks:
+    - name: Создать cloud-config файл
+      become: yes
+      become_method: sudo
+      template:
+        src: templates/cloud-init.yml.j2
+        dest: '{{ snippets_pathe }}{{ item.value.vmid }}-user.yml'
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool)
+
+- name: Initial setup VM
+  hosts: localhost
+  tasks:
+    - name: Clone VMs
+      community.proxmox.proxmox_kvm:
+        node: "{{ node }}"
+        name: "{{ item.value.name }}"
+        newid: "{{ item.value.vmid }}"
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        # With vmid set, community.proxmox accepts clone as the clone operation
+        # marker while vmid identifies the source VM by its numeric ID.
+        vmid: "{{ clone_vm if (clone_vm | string).isdigit() else omit }}"
+        clone: "{{ 'source' if (clone_vm | string).isdigit() else clone_vm }}"
+        # For a clean-disk template clone, first request a linked clone.
+        full: "{{ not (clean_disk | default(false) | bool) }}"
+        ipconfig:
+          ipconfig0: 'ip=dhcp'
+        agent: 'enabled=1'
+      loop: "{{ vms | dict2items }}"
+      register: linked_clone_result
+      ignore_errors: "{{ clean_disk | default(false) | bool }}"
+
+    - name: Fall back to a full clone when linked clone is unsupported
+      community.proxmox.proxmox_kvm:
+        node: "{{ node }}"
+        name: "{{ failed_clone.item.value.name }}"
+        newid: "{{ failed_clone.item.value.vmid }}"
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        vmid: "{{ clone_vm if (clone_vm | string).isdigit() else omit }}"
+        clone: "{{ 'source' if (clone_vm | string).isdigit() else clone_vm }}"
+        full: yes
+        ipconfig:
+          ipconfig0: 'ip=dhcp'
+        agent: 'enabled=1'
+      loop: "{{ linked_clone_result.results | default([]) | selectattr('failed', 'defined') | selectattr('failed') | list }}"
+      loop_control:
+        loop_var: failed_clone
+        label: "{{ failed_clone.item.value.name }}"
+      when: clean_disk | default(false) | bool
+
+    - name: Read cloned VM hardware configuration for clean disk replacement
+      ansible.builtin.uri:
+        url: "https://{{ api_host }}:{{ api_port | default(8006) }}/api2/json/nodes/{{ node }}/qemu/{{ item.value.vmid }}/config"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ api_user }}!{{ api_token_id }}={{ api_token_secret }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        return_content: true
+      loop: "{{ vms | dict2items }}"
+      register: cloned_vm_configs
+
+    - name: Detect inherited Cloud-Init CDROM safely
+      ansible.builtin.set_fact:
+        cloudinit_ide0_by_vmid: "{{ cloudinit_ide0_by_vmid | default({}) | combine({ (item.item.value.vmid | string): ('cloudinit' in (item.json.data.ide0 | default('')) and 'media=cdrom' in (item.json.data.ide0 | default('')) ) }) }}"
+      loop: "{{ cloned_vm_configs.results | default([]) }}"
+      loop_control:
+        label: "VMID {{ item.item.value.vmid }}"
+
+    - name: Verify that each cloned VM has a replaceable OS disk
+      ansible.builtin.assert:
+        that:
+          - >-
+            (item.json.data | dict2items
+             | selectattr('key', 'match', '^(scsi|virtio|sata|ide)[0-9]+$')
+             | rejectattr('value', 'search', 'cloudinit|media=cdrom|none')
+             | list | length) > 0
+        fail_msg: "No OS disk found in the source template for VMID {{ item.item.value.vmid }}; the clean disk was not created."
+      loop: "{{ cloned_vm_configs.results | default([]) }}"
+      loop_control:
+        label: "VMID {{ item.item.value.vmid }}"
+      when: clean_disk | default(false) | bool
+
+    - name: Identify source OS disk and storage for each cloned VM
+      ansible.builtin.set_fact:
+        clean_vm_disks: "{{ clean_vm_disks | default({}) | combine({ (item.item.value.vmid | string): {'disk': disk_key, 'storage': item.json.data[disk_key].split(':', 1)[0], 'remove_cloudinit_ide0': ('cloudinit' in (item.json.data.ide0 | default('')) and 'media=cdrom' in (item.json.data.ide0 | default('')))} }) }}"
+      vars:
+        disk_candidates: "{{ item.json.data | dict2items | selectattr('key', 'match', '^(scsi|virtio|sata|ide)[0-9]+$') | rejectattr('value', 'search', 'cloudinit|media=cdrom|none') | map(attribute='key') | list }}"
+        disk_key: "{{ item.json.data.bootdisk if item.json.data.bootdisk is defined and item.json.data.bootdisk in disk_candidates else (disk_candidates | first) }}"
+      loop: "{{ cloned_vm_configs.results | default([]) }}"
+      loop_control:
+        label: "VMID {{ item.item.value.vmid }} · {{ item.item.value.name }}"
+      when: clean_disk | default(false) | bool
+
+    - name: Remove the cloned operating system disk
+      community.proxmox.proxmox_disk:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        vmid: "{{ item.value.vmid }}"
+        disk: "{{ clean_vm_disks[item.value.vmid | string].disk }}"
+        state: absent
+      loop: "{{ vms | dict2items }}"
+      when: clean_disk | default(false) | bool
+
+    - name: Create a blank disk using the selected size
+      community.proxmox.proxmox_disk:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        vmid: "{{ item.value.vmid }}"
+        disk: "{{ clean_vm_disks[item.value.vmid | string].disk }}"
+        storage: "{{ clean_vm_disks[item.value.vmid | string].storage }}"
+        size: "{{ item.value.size | regex_replace('G$', '') }}"
+        state: present
+      loop: "{{ vms | dict2items }}"
+      when: clean_disk | default(false) | bool
+
+    - name: Remove inherited Cloud-Init CDROM before first boot
+      community.proxmox.proxmox_disk:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        vmid: "{{ item.value.vmid }}"
+        disk: ide0
+        state: absent
+      loop: "{{ vms | dict2items }}"
+      when:
+        - clean_disk | default(false) | bool
+        - cloudinit_ide0_by_vmid[item.value.vmid | string] | default(false)
+
+    - name: Attach the selected ISO as a CD/DVD drive
+      community.proxmox.proxmox_disk:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        vmid: "{{ item.value.vmid }}"
+        disk: ide2
+        media: cdrom
+        iso_image: "{{ cdrom_iso }}"
+        state: present
+      loop: "{{ vms | dict2items }}"
+      when: cdrom_iso | default('') | length > 0
+
+
+    - name: Update network settings
+      community.proxmox.proxmox_kvm:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        node: "{{ node }}"
+        vmid: "{{ item.value.vmid }}"
+        cores: '{{ item.value.cores }}'
+        sockets: 1
+        memory: '{{ item.value.memory }}'
+        ciuser: "{{ ciuser if not (clean_disk | default(false) | bool) else omit }}"
+        cipassword: "{{ cipassword if not (clean_disk | default(false) | bool) else omit }}"
+        searchdomains: "{{ (item.value.name ~ (domain_name | default('.mavrin.lan'))) if not (clean_disk | default(false) | bool) else omit }}"
+        ipconfig: "{{ {'ipconfig0': 'ip=' ~ item.value.ipaddress ~ '/24,gw=192.168.0.1'} if not (clean_disk | default(false) | bool) else omit }}"
+        boot: "{{ ('order=ide2;' ~ clean_vm_disks[item.value.vmid | string].disk) if (clean_disk | default(false) | bool and cdrom_iso | default('') | length > 0) else omit }}"
+        cicustom: "{{ omit if (clean_disk | default(false) | bool) else 'user=' ~ snippets_storage ~ ':snippets/' ~ item.value.vmid ~ '-user.yml' }}"
+        agent: 'enabled=1'
+        # sshkeys: "{{ lookup('file', '~/.ssh/id_rsa.pub') }}"
+        # hookscript: local:snippets/hookscript.sh
+        timeout: 60
+        update: true
+      # loop: "{{ lookup('dict', vms) }}"
+      loop: "{{ vms | dict2items }}"
+
+    - name: Resize disk
+      community.proxmox.proxmox_disk:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        vmid: "{{ item.value.vmid }}"
+        disk: 'scsi0'
+        size: '{{ item.value.size }}'
+        state: 'resized'
+        timeout: 60
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool)
+
+    - name: Start VMs
+      community.proxmox.proxmox_kvm:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host: "{{ api_host }}"
+        api_port: "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        node: "{{ node }}"
+        vmid: "{{ item.value.vmid }}"
+        state: 'started'
+        timeout: 60
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool) or (cdrom_iso | default('') | length > 0)
+    - name: Pause for 15 seconds
+      pause:
+        seconds: 15
+      when: not (clean_disk | default(false) | bool)
+
+    - name: Add VMs to inventory
+      add_host:
+        name: "{{ item.value.ipaddress }}"
+        ansible_port: 22
+        ansible_user: "{{ ciuser }}"  
+        groups: created_vms
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool)
+
+    - name: Ожидать, пока SSH станет доступен на всех новых VM
+      wait_for:
+        host: "{{ item.value.ipaddress }}"
+        port: 22
+        state: started
+        delay: 30          
+        timeout: 300       
+        connect_timeout: 10
+      loop: "{{ vms | dict2items }}"
+      delegate_to: localhost
+      when: not (clean_disk | default(false) | bool)
+    
+- name: Настройка swap на новых виртуальных машинах
+  hosts: localhost
+  become: yes
+  tasks:
+    - name: Проверить, включен ли swap (и создать, если нужно)
+      when: swap is defined and swap | bool and not (clean_disk | default(false) | bool)
+      block:
+        - name: Создать файл подкачки
+          command: dd if=/dev/zero of=/swapfile bs=1G count={{ swap_size | default(2) }}
+          args:
+            creates: /swapfile
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Установить права на файл подкачки
+          file:
+            path: /swapfile
+            mode: '0600'
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Инициализировать файл как swap
+          command: mkswap /swapfile
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Активировать файл подкачки
+          command: swapon /swapfile
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          changed_when: true   # почти всегда меняет состояние
+
+        - name: Добавить swap в fstab (если ещё нет)
+          lineinfile:
+            path: /etc/fstab
+            line: '/swapfile none swap sw 0 0'
+            state: present
+            create: yes
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Проверка работы swap
+          command: free -h
+          register: swap_check
+          changed_when: false
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Вывести результат проверки swap
+          debug:
+            var: item.stdout_lines
+          loop: "{{ swap_check.results }}"
+          loop_control:
+            label: "{{ item.item.value.name }} ({{ item.item.value.ipaddress }})"
+          when: swap_check.results is defined
+      ignore_errors: yes   
+            
+    - name: Проверка на необходимость установки docker
+      when: docker is defined and docker | bool and not (clean_disk | default(false) | bool)
+      block:
+        - name: Установить зависимости для Docker (в VM)
+          apt:
+            name:
+              - ca-certificates
+              - curl
+              - gnupg
+            state: present
+            update_cache: yes
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          ignore_errors: yes
+
+        - name: Создать директорию для ключей Docker в VM
+          file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: '0755'
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          ignore_errors: yes
+
+        - name: Скачать и добавить GPG-ключ Docker в VM
+          get_url:
+            url: https://download.docker.com/linux/ubuntu/gpg
+            dest: /etc/apt/keyrings/docker.asc
+            mode: '0644'
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          ignore_errors: yes
+
+        - name: Добавить репозиторий Docker в VM (deb822)
+          copy:
+            dest: /etc/apt/sources.list.d/docker.sources
+            content: |
+              Types: deb
+              URIs: https://download.docker.com/linux/ubuntu
+              Suites: noble
+              Components: stable
+              Signed-By: /etc/apt/keyrings/docker.asc
+              Architectures: amd64 arm64
+            mode: '0644'
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Обновить кэш apt в VM
+          apt:
+            update_cache: yes
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+        - name: Установить Docker в VM
+          apt:
+            name: docker-ce
+            state: present
+          become: yes
+          register: docker_install
+          retries: 5
+          delay: 10
+          until: docker_install is success
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+
+
+        - name: Добавить пользователя в группу docker
+          user:
+            name: "{{ ciuser }}"
+            groups: docker
+            append: yes
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          ignore_errors: yes
+
+          
+        - name: Проверка версии Docker (внутри VM)
+          command: docker --version
+          register: docker_version
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          become: yes
+          ignore_errors: yes                    
+
+        - name: Вывести версии Docker для всех VM
+          debug:
+            msg: |
+              VM: {{ item.item.value.name }} ({{ item.item.value.ipaddress }})
+              Версия Docker: {{ item.stdout | default('Не удалось получить') }}
+          loop: "{{ docker_version.results }}"
+          when: docker_version.results is defined
+
+        - name: Установить Docker Compose как плагин
+          apt:
+            name: docker-compose-plugin
+            state: present
+            update_cache: yes
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          register: compose_install
+          retries: 3
+          delay: 5
+          until: compose_install is success
+
+        - name: Проверка версии Docker Compose v2
+          command: docker compose version
+          register: compose_version
+          changed_when: false
+          become: yes
+          delegate_to: "{{ item.value.ipaddress }}"
+          loop: "{{ vms | dict2items }}"
+          ignore_errors: yes
+
+        - name: Вывести версию Docker Compose
+          debug:
+            msg: "VM {{ item.item.value.name }} → Docker Compose: {{ item.stdout | default('не удалось получить') }}"
+          loop: "{{ compose_version.results }}"
+          when: compose_version.results is defined
+      ignore_errors: yes
+
+    - name: Проверка на необходимость установки Python
+      when: python is defined and python | bool and not (clean_disk | default(false) | bool)
+      block:
+        - name: Установить Python3 и Pip
+          apt:
+            name:
+              - python3
+              - python3-pip
+            state: present  
+          register: result
+          retries: 5  # Количество попыток
+          delay: 20   # Задержка в секундах между попытками
+          until: result is succeeded  # Условие для завершения попыток 
+        - name: Проверка версии python
+          command: python3 -V
+          register: python_version
+        - name: Версия python
+          debug:
+            var: python_version.stdout
+        - name: Проверка pip3
+          command: pip3 -V
+          register: pip_version
+        - name: Версия pip3
+          debug:
+            var: pip_version.stdout
+      ignore_errors: yes
+        
+
+- name: Успешно настроили VM → убираем зависимость от snippets
+  hosts: localhost
+  become: yes
+  tasks:
+    - name: Даём VM немного пожить после первого запуска
+      pause:
+        seconds: 15
+      when: not (clean_disk | default(false) | bool)
+
+    - name: Удаляем ссылку на custom user-data (очищаем cicustom)
+      community.proxmox.proxmox_kvm:
+        api_user:     "{{ api_user }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        api_host:     "{{ api_host }}"
+        api_port:     "{{ api_port | default(8006) }}"
+        validate_certs: "{{ api_validate_certs | default(false) }}"
+        node:         "{{ node }}"
+        vmid:         "{{ item.value.vmid }}"
+        cicustom:     ""                  
+        update:       true
+        timeout:      30
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool)
+      register: cicustom_clear
+      retries: 3
+      delay: 5
+      until: cicustom_clear is success
+
+    - name: Удаляем cloud-init snippet-файл с Proxmox-хоста
+      become: yes
+      become_method: sudo
+      file:
+        path: "{{ snippets_pathe }}{{ item.value.vmid }}-user.yml"
+        state: absent
+      delegate_to: "{{ groups['proxmox'][0] }}"  
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool)
+      ignore_errors: yes
+      
+    - name: Показываем, какой путь мы пытаемся удалить
+      debug:
+        msg: "Удаляем файл: {{ snippets_pathe }}{{ item.value.vmid }}-user.yml"
+      loop: "{{ vms | dict2items }}"
+      when: not (clean_disk | default(false) | bool)
+
+
+    - name: Отключаем cloud-init в госте (на всякий случай)
+      when: cloudinit_disable | default(true) | bool and not (clean_disk | default(false) | bool)
+      file:
+        path: /etc/cloud/cloud-init.disabled
+        state: touch
+        mode: '0644'
+      become: yes
+      delegate_to: "{{ item.value.ipaddress }}"
+      loop: "{{ vms | dict2items }}"
+      ignore_errors: yes

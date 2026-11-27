@@ -1,0 +1,78 @@
+---
+- name: Upgrade Ubuntu or Astra Linux guests
+  hosts: guests
+  become: true
+  vars_files:
+    - proxmox/group_vars/all/vars
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+  serial: "{{ update_batch | default(1) }}"
+  tasks:
+    - name: Read OS identity before upgrade
+      ansible.builtin.command: lsb_release -ds
+      register: os_before
+      changed_when: false
+
+    - name: Stop when this workflow does not support the detected OS
+      ansible.builtin.assert:
+        that:
+          - "'Ubuntu' in ansible_facts.distribution or 'Astra' in ansible_facts.distribution"
+        fail_msg: "This OS upgrade workflow supports Ubuntu LTS and Astra Linux only. Detected: {{ ansible_facts.distribution }}"
+
+    - name: Upgrade Astra Linux packages from configured Astra repositories
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: dist
+      register: astra_upgrade
+      when: "'astra' in ansible_facts.distribution | lower"
+
+    - name: Enable Ubuntu LTS release upgrades
+      ansible.builtin.lineinfile:
+        path: /etc/update-manager/release-upgrades
+        regexp: '^Prompt='
+        line: 'Prompt=lts'
+        create: true
+      when: ansible_facts.distribution == 'Ubuntu'
+
+    - name: Install Ubuntu release upgrader
+      ansible.builtin.apt:
+        name: ubuntu-release-upgrader-core
+        state: present
+        update_cache: true
+      when: ansible_facts.distribution == 'Ubuntu'
+
+    - name: Upgrade Ubuntu to the next available LTS release
+      ansible.builtin.command: do-release-upgrade -f DistUpgradeViewNonInteractive
+      register: ubuntu_release_upgrade
+      failed_when: >-
+        ubuntu_release_upgrade.rc != 0 and
+        'There is no development version of an LTS available.' not in ubuntu_release_upgrade.stdout
+      changed_when: ubuntu_release_upgrade.rc == 0
+      when: ansible_facts.distribution == 'Ubuntu'
+
+    - name: Reconnect after Ubuntu release upgrade changes Python
+      ansible.builtin.meta: reset_connection
+      when: ansible_facts.distribution == 'Ubuntu' and ubuntu_release_upgrade.rc | default(1) == 0
+
+    - name: Check whether reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Reboot after OS upgrade when required
+      ansible.builtin.reboot:
+        msg: Rebooting after operating system update
+        reboot_timeout: 1800
+      when: reboot_required.stat.exists
+
+    - name: Read OS identity after upgrade
+      ansible.builtin.command: lsb_release -ds
+      register: os_after
+      changed_when: false
+
+    - name: Report concise OS upgrade summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ os_before.stdout }} -> {{ os_after.stdout }};
+          {% if 'astra' in ansible_facts.distribution | lower %}Astra Linux package update completed{% elif ubuntu_release_upgrade.rc | default(1) == 0 %}Ubuntu LTS upgrade completed{% else %}no newer Ubuntu LTS release is offered yet{% endif %};
+          {{ 'reboot required' if reboot_required.stat.exists else 'reboot not required' }}

@@ -1,0 +1,29 @@
+#cloud-config
+ssh_pwauth: true
+users:
+  - name: {{ ciuser | to_json }}
+    passwd: {{ (cipassword | string | password_hash('sha512')) | to_json }}
+    lock_passwd: false
+    sudo: ['ALL=(ALL) NOPASSWD:ALL']
+    groups: sudo
+    shell: /bin/bash
+    ssh-authorized-keys: {{ ([ssh_public_key] if ssh_public_key is defined and ssh_public_key else []) | to_json }}
+fqdn: {{ (item.value.name ~ domain_name) | to_json }}
+hostname: {{ item.value.name | to_json }}
+manage_etc_hosts: true
+package_update: true
+package_upgrade: true
+timezone: {{ timezone | to_json }}
+packages:
+  - qemu-guest-agent
+  - ncdu
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - software-properties-common
+runcmd:
+  - locale-gen {{ locale }}
+  - localectl set-locale LANG={{ locale }}
+  - echo "PasswordAuthentication yes" > /etc/ssh/sshd_config.d/70-enable-password.conf
+  - systemctl restart ssh
+  - systemctl enable --now qemu-guest-agent

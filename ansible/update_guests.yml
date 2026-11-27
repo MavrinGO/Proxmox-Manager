@@ -1,0 +1,68 @@
+---
+- name: Update Linux guest packages (Ubuntu, Debian and Astra Linux)
+  hosts: guests
+  become: true
+  vars_files:
+    - proxmox/group_vars/all/vars
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+  serial: "{{ update_batch | default(2) }}"
+  tasks:
+    - name: Detect supported Linux distribution
+      ansible.builtin.command: lsb_release -is
+      register: detected_distribution
+      changed_when: false
+
+    - name: Validate supported package manager workflow
+      ansible.builtin.assert:
+        that:
+          - "detected_distribution.stdout in ['Ubuntu', 'Debian', 'Astra', 'AstraLinux']"
+        fail_msg: "APT package updates are not enabled for {{ detected_distribution.stdout }}"
+    - name: Read guest OS identity
+      ansible.builtin.command: lsb_release -ds
+      register: guest_os_before
+      changed_when: false
+
+    - name: Finish interrupted package configuration
+      ansible.builtin.command: dpkg --configure -a
+      register: dpkg_recovery
+      changed_when: dpkg_recovery.stdout | length > 0
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: Repair incomplete package dependencies
+      ansible.builtin.apt:
+        state: fixed
+
+    - name: Refresh apt package index
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Upgrade guest packages
+      ansible.builtin.apt:
+        upgrade: dist
+      register: guest_update
+
+    - name: Check whether a reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Reboot guest after package update when required
+      ansible.builtin.reboot:
+        msg: Rebooting after package updates
+        reboot_timeout: 900
+      when: reboot_required.stat.exists
+
+    - name: Read guest OS identity after update
+      ansible.builtin.command: lsb_release -ds
+      register: guest_os_after
+      changed_when: false
+
+    - name: Show concise update summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ guest_os_before.stdout }} -> {{ guest_os_after.stdout }};
+          package update completed;
+          {{ 'reboot required' if reboot_required.stat.exists else 'reboot not required' }}

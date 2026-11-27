@@ -1,0 +1,4 @@
+[
+  {"id":"docker","label":"Docker Engine","description":"Docker CE и Compose plugin","icon":"box"},
+  {"id":"python","label":"Python 3","description":"Интерпретатор и pip","icon":"code"}
+]
