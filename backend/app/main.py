@@ -44,7 +44,7 @@ with engine.begin() as connection:
             connection.execute(text("UPDATE application_links SET position = :position WHERE id = :id"), {"position": index, "id": row.id})
     if engine.dialect.name == "postgresql":
         connection.execute(text("ALTER TABLE jobs ALTER COLUMN title TYPE TEXT"))
-app = FastAPI(title="Proxmox Ubuntu Manager", version="1.0")
+app = FastAPI(title="Proxmox Manager", version="1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 _release_cache = {"updated": 0.0, "data": None}
 

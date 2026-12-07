@@ -69,16 +69,19 @@ ssh-keygen -t rsa -b 3072 -m PEM -f ~/.ssh/proxmox_manager_ansible -N ""
 Добавьте публичную часть на Proxmox. Замените пользователя и адрес на свои:
 
 ```bash
-ssh-copy-id -i ~/.ssh/proxmox_manager_ansible.pub proxmox-admin@192.0.2.10
+ssh-copy-id -i ~/.ssh/proxmox_manager_ansible.pub proxmox-admin@192.168.0.165
 ```
 
-Проверьте подключение с этой же Linux-машины:
+Проверьте подключение с этой же Linux-машины(после пропишите exit):
 
 ```bash
-ssh -i ~/.ssh/proxmox_manager_ansible -o IdentitiesOnly=yes proxmox-admin@192.0.2.10
+ssh -i ~/.ssh/proxmox_manager_ansible -o IdentitiesOnly=yes proxmox-admin@192.168.0.165
+```
+```bash
+exit
 ```
 
-После успешной проверки откройте **Настройки → Подключение Proxmox** и вставьте содержимое приватного ключа:
+После успешной проверки откройте **Настройки → Подключение Proxmox** и вставьте содержимое приватного ключа с сервера где установлен ProxmoxManager:
 
 ```bash
 cat ~/.ssh/proxmox_manager_ansible
@@ -117,7 +120,7 @@ docker compose logs -f api worker
 
 | Поле | Что указать |
 | --- | --- |
-| URL Proxmox | Адрес API, например `https://192.0.2.10:8006` |
+| URL Proxmox | Адрес API, например `https://192.168.0.165:8006` |
 | SSH узел | IP-адрес или имя узла, доступное из контейнера; используется для SSH и Ansible |
 | Узел Proxmox | Точное имя узла из Proxmox, например `pve-node` |
 | API пользователь | Пользователь, которому принадлежит API-токен, например `root@pam` |
@@ -271,13 +274,13 @@ ssh-keygen -t rsa -b 3072 -m PEM -f ~/.ssh/proxmox_manager_ansible -N ""
 Install its public key on Proxmox. Replace the example user and address with yours:
 
 ```bash
-ssh-copy-id -i ~/.ssh/proxmox_manager_ansible.pub proxmox-admin@192.0.2.10
+ssh-copy-id -i ~/.ssh/proxmox_manager_ansible.pub proxmox-admin@192.168.0.165
 ```
 
 Test the connection from the same Linux machine:
 
 ```bash
-ssh -i ~/.ssh/proxmox_manager_ansible -o IdentitiesOnly=yes proxmox-admin@192.0.2.10
+ssh -i ~/.ssh/proxmox_manager_ansible -o IdentitiesOnly=yes proxmox-admin@192.168.0.165
 ```
 
 After the connection succeeds, open **Settings → Proxmox connection** and paste the private key:
@@ -319,7 +322,7 @@ Sign in with `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`. Then open **Sett
 
 | Field | Value |
 | --- | --- |
-| Proxmox URL | API address, for example `https://192.0.2.10:8006` |
+| Proxmox URL | API address, for example `https://192.168.0.165:8006` |
 | SSH host | Node IP address or hostname reachable from the container |
 | Proxmox node | Exact Proxmox node name, for example `pve-node` |
 | API user | Owner of the API token, for example `proxmox-manager@pve` |

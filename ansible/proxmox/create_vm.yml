@@ -532,13 +532,13 @@
       when: not (clean_disk | default(false) | bool)
 
 
-    - name: Отключаем cloud-init в госте (на всякий случай)
-      when: cloudinit_disable | default(true) | bool and not (clean_disk | default(false) | bool)
-      file:
-        path: /etc/cloud/cloud-init.disabled
-        state: touch
-        mode: '0644'
-      become: yes
-      delegate_to: "{{ item.value.ipaddress }}"
-      loop: "{{ vms | dict2items }}"
-      ignore_errors: yes
+    # - name: Отключаем cloud-init в госте (на всякий случай)
+    #   when: cloudinit_disable | default(true) | bool and not (clean_disk | default(false) | bool)
+    #   file:
+    #     path: /etc/cloud/cloud-init.disabled
+    #     state: touch
+    #     mode: '0644'
+    #   become: yes
+    #   delegate_to: "{{ item.value.ipaddress }}"
+    #   loop: "{{ vms | dict2items }}"
+    #   ignore_errors: yes
